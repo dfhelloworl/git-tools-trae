@@ -30,7 +30,7 @@ const USER_CONFIG = {
     // 目标仓库路径，留空默认使用当前目录
     projectPath: '/Users/dengfei/project/trae-tool',
     // 单轮问题（与 promptListPath 二选一）
-    prompt: '优化一下代码结构增加可读性',
+    prompt: '开头增加作者信息',
     // 问题列表文件（.txt/.json），每行一个问题；设置后会逐轮执行
     promptListPath: '/Users/dengfei/project/trae-tool/test-question-list.txt',
     // 是否首轮新会话
