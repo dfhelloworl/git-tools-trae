@@ -1,0 +1,5 @@
+node_modules/
+.trae-runtime-home/
+.trae-automation-state.json
+trae-automation-error-*.png
+.DS_Store
