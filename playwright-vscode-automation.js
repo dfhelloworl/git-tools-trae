@@ -6,9 +6,11 @@
  *
  * 运行示例:
  *   node playwright-vscode-automation.js --project ~/my/repo --prompt "修复 lint 问题" --new-session
+ *   node playwright-vscode-automation.js --project ~/my/repo --prompt-list ./test-question-list.txt
  *
  * 说明:
- * - 固定模型（默认 DeepSeek-Chat，可通过 --model 覆盖）
+ * - 固定模型（默认 GPT-5.3-Codex，可通过 --model 覆盖）
+ * - 默认切换到非自动模式（manual，可通过 --mode 覆盖）
  * - 权限弹窗统一自动允许
  * - 每轮前创建分支，结束后提交并推送
  * - 自动创建 PR（同 session 合上一轮分支；新 session 合主干）
@@ -22,14 +24,41 @@ const fs = require('fs');
 const readline = require('readline');
 const { execSync, spawnSync } = require('child_process');
 
+// ===================== 用户配置区（按需修改） =====================
+// 说明：命令行参数优先级高于 USER_CONFIG。
+const USER_CONFIG = {
+    // 目标仓库路径，留空默认使用当前目录
+    projectPath: '/Users/dengfei/project/trae-tool',
+    // 单轮问题（与 promptListPath 二选一）
+    prompt: '优化一下代码结构增加可读性',
+    // 问题列表文件（.txt/.json），每行一个问题；设置后会逐轮执行
+    promptListPath: '/Users/dengfei/project/trae-tool/test-question-list.txt',
+    // 是否首轮新会话
+    newSession: true,
+    // 模型（可改）
+    modelName: 'GPT-5.3-Codex',
+    // 模型校验是否严格失败（true=未确认到目标模型就报错）
+    strictModelValidation: false,
+    // manual | auto
+    runMode: 'manual',
+    // true=不询问直接提交；false=提交前人工确认
+    autoApprove: false,
+    // true=保留窗口便于调试
+    debug: false
+};
+// ==============================================================
+
 const DEFAULTS = {
     executablePath: '/Applications/Trae.app/Contents/MacOS/Electron',
-    modelName: 'DeepSeek-Chat',
+    modelName: 'GPT-5.3-Codex',
+    strictModelValidation: false,
+    runMode: 'manual',
     stateFileName: '.trae-automation-state.json',
     completionTexts: ['任务完成', 'completed', 'done'],
     waitUiMs: 10000,
     waitStepMs: 1000,
-    waitTimeoutMs: 20 * 60 * 1000
+    waitTimeoutMs: 20 * 60 * 1000,
+    useSandboxHome: true
 };
 
 const SELECTORS = {
@@ -37,6 +66,9 @@ const SELECTORS = {
     soloCoder: [
         '[data-testid="ai-mode-solo-coder"]',
         '[data-testid="solo-coder"]',
+        '[data-testid*="solo"][data-testid*="coder"]',
+        '[aria-label*="SOLO Coder"]',
+        '[aria-label*="Solo Coder"]',
         'text=SOLO Coder',
         'text=Solo Coder'
     ],
@@ -45,6 +77,21 @@ const SELECTORS = {
         '[data-testid="model-selector"]',
         '.model-selector',
         'button:has-text("Model")'
+    ],
+    manualMode: [
+        '[data-testid*="manual"]',
+        '[data-testid*="non-auto"]',
+        '[data-testid*="normal-mode"]',
+        'text=Manual',
+        'text=手动',
+        'text=非自动'
+    ],
+    autoMode: [
+        '[data-testid="ai-mode-auto"]',
+        '[data-testid*="auto-mode"]',
+        '[data-testid*="auto"]',
+        'text=Auto',
+        'text=自动'
     ],
     chatInput: ['.chat-input-v2-input-box-editable', '[contenteditable="true"]'],
     sendButton: ['.chat-input-v2-send-button', '[data-testid="send-button"]'],
@@ -74,6 +121,28 @@ function parseArgs(argv) {
         }
     }
     return result;
+}
+
+function loadPromptList(listPath) {
+    const absPath = expandHome(listPath);
+    if (!fs.existsSync(absPath)) {
+        throw new Error(`问题列表文件不存在: ${absPath}`);
+    }
+    const raw = fs.readFileSync(absPath, 'utf8').trim();
+    if (!raw) {
+        throw new Error(`问题列表为空: ${absPath}`);
+    }
+    if (absPath.endsWith('.json')) {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) {
+            throw new Error('JSON 列表格式错误，需为字符串数组。');
+        }
+        return parsed.map(item => String(item).trim()).filter(Boolean);
+    }
+    return raw
+        .split('\n')
+        .map(line => line.trim())
+        .filter(line => Boolean(line) && !line.startsWith('#'));
 }
 
 function runGit(cwd, command) {
@@ -161,6 +230,15 @@ function saveState(statePath, data) {
     fs.writeFileSync(statePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
 }
 
+function ensureElectronWritableHome(repoRoot) {
+    const runtimeHome = path.join(repoRoot, '.trae-runtime-home');
+    const appDir = path.join(runtimeHome, 'Library', 'Application Support', 'Trae', 'logs');
+    const extDir = path.join(runtimeHome, '.trae', 'extensions');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.mkdirSync(extDir, { recursive: true });
+    return runtimeHome;
+}
+
 function createRoundBranch(repoRoot, newSession) {
     const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const branchName = newSession ? `auto/session-${ts}` : `auto/round-${ts}`;
@@ -235,8 +313,14 @@ async function clickFirstVisible(page, selectors, timeoutMs = 5000, force = true
             const loc = page.locator(selector).first();
             if (await loc.count() > 0 && await loc.isVisible().catch(() => false)) {
                 await loc.scrollIntoViewIfNeeded().catch(() => undefined);
-                await loc.click({ force }).catch(() => undefined);
-                return true;
+                let clicked = false;
+                try {
+                    await loc.click({ force });
+                    clicked = true;
+                } catch (_) {
+                    clicked = false;
+                }
+                if (clicked) return true;
             }
         }
         await page.waitForTimeout(300);
@@ -251,8 +335,14 @@ async function clickByText(page, textVariants, timeoutMs = 5000, force = true) {
             const loc = page.getByText(t, { exact: false }).first();
             if (await loc.count() > 0 && await loc.isVisible().catch(() => false)) {
                 await loc.scrollIntoViewIfNeeded().catch(() => undefined);
-                await loc.click({ force }).catch(() => undefined);
-                return true;
+                let clicked = false;
+                try {
+                    await loc.click({ force });
+                    clicked = true;
+                } catch (_) {
+                    clicked = false;
+                }
+                if (clicked) return true;
             }
         }
         await page.waitForTimeout(300);
@@ -264,19 +354,107 @@ async function fillPrompt(page, prompt) {
     for (const selector of SELECTORS.chatInput) {
         const loc = page.locator(selector).first();
         if (await loc.count() > 0 && await loc.isVisible().catch(() => false)) {
-            await loc.click({ force: true });
-            await loc.fill(prompt);
-            return true;
+            await loc.click({ force: true }).catch(() => undefined);
+            await page.waitForTimeout(120);
+
+            // 输入框可能是 contenteditable，优先走键盘输入，失败再走 DOM 注入。
+            try {
+                await page.keyboard.press('Meta+A').catch(() => undefined);
+                await page.keyboard.press('Backspace').catch(() => undefined);
+                await page.keyboard.type(prompt, { delay: 8 });
+            } catch (_) {
+                await loc.evaluate((el, text) => {
+                    if ('value' in el) {
+                        el.value = text;
+                    } else {
+                        el.textContent = text;
+                    }
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }, prompt).catch(() => undefined);
+            }
+
+            const entered = await loc.evaluate((el) => {
+                if ('value' in el) return String(el.value || '').trim();
+                return String(el.textContent || '').trim();
+            }).catch(() => '');
+
+            if (entered.length > 0) {
+                return true;
+            }
         }
     }
     return false;
 }
 
-async function selectFixedModel(page, modelName) {
+function escapeRegExp(input) {
+    return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function clickModelOptionExact(page, modelName, timeoutMs = 6000) {
+    const exactPattern = new RegExp(`^\\s*${escapeRegExp(modelName)}\\s*$`, 'i');
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        const exactByText = page.getByText(exactPattern).first();
+        if (await exactByText.count() > 0 && await exactByText.isVisible().catch(() => false)) {
+            await exactByText.click({ force: true }).catch(() => undefined);
+            return true;
+        }
+
+        // 兜底：在候选项里找文本完全等于 modelName 的节点
+        const clicked = await page.evaluate((target) => {
+            const all = Array.from(document.querySelectorAll('*'));
+            for (const el of all) {
+                const text = (el.textContent || '').trim();
+                if (text.toLowerCase() === target.toLowerCase()) {
+                    const rect = el.getBoundingClientRect();
+                    const visible = rect.width > 0 && rect.height > 0;
+                    if (visible) {
+                        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }, modelName).catch(() => false);
+        if (clicked) return true;
+
+        await page.waitForTimeout(250);
+    }
+    return false;
+}
+
+async function selectFixedModel(page, modelName, strictModelValidation = false) {
     await clickFirstVisible(page, SELECTORS.modelTrigger, 4000);
-    const selected = await clickByText(page, [modelName], 6000);
+    const selected = await clickModelOptionExact(page, modelName, 7000);
     if (!selected) {
         throw new Error(`未找到指定模型: ${modelName}`);
+    }
+
+    // 切换后验证，避免选中相似模型（如 5.4）
+    await page.waitForTimeout(250);
+    const modelMatched = await page.evaluate((target) => {
+        const normalizedTarget = target.trim().toLowerCase();
+        const trigger = document.querySelector('[data-testid="ai-model-selector"], [data-testid="model-selector"], .model-selector');
+        const triggerText = (trigger?.textContent || '').trim().toLowerCase();
+        if (triggerText && triggerText.includes(normalizedTarget)) return true;
+
+        const nodes = Array.from(document.querySelectorAll('*'));
+        return nodes.some((el) => {
+            const text = (el.textContent || '').trim().toLowerCase();
+            if (!text.includes(normalizedTarget)) return false;
+            const cls = String(el.className || '').toLowerCase();
+            const selected = el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true';
+            return selected || cls.includes('active') || cls.includes('selected');
+        });
+    }, modelName).catch(() => false);
+
+    if (!modelMatched) {
+        const message = `模型校验未确认当前模型为: ${modelName}（可能已切换成功，但未命中校验标记）`;
+        if (strictModelValidation) {
+            throw new Error(message);
+        }
+        console.warn(`⚠️ ${message}`);
     }
 }
 
@@ -292,11 +470,56 @@ async function autoAllowPermissions(page) {
     return false;
 }
 
+async function autoAnswerModelQuestion(page) {
+    // 1) 优先点击明确标注“推荐”的选项
+    const recommendedOption = page.getByRole('button', { name: /(推荐|recommended)/i }).first();
+    if (await recommendedOption.count() > 0 && await recommendedOption.isVisible().catch(() => false)) {
+        await recommendedOption.click({ force: true }).catch(() => undefined);
+        console.log('🤖 已自动选择推荐选项');
+        return true;
+    }
+
+    // 2) 若无推荐标记，尝试在“提问/选择”区域点第一个可选按钮
+    const picked = await page.evaluate(() => {
+        const isVisible = (el) => {
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return false;
+            const style = window.getComputedStyle(el);
+            return style.visibility !== 'hidden' && style.display !== 'none' && style.pointerEvents !== 'none';
+        };
+
+        const textOf = (el) => (el.textContent || '').trim();
+        const hasQuestionHint = (el) => /请选择|你希望|选择一个|select|choose/i.test(textOf(el));
+
+        const all = Array.from(document.querySelectorAll('*'));
+        const containers = all.filter((el) => hasQuestionHint(el) && isVisible(el));
+        if (containers.length === 0) return false;
+
+        const bad = /取消|关闭|cancel|close|稍后|later/i;
+        for (const container of containers) {
+            const buttons = Array.from(container.querySelectorAll('button,[role="button"]'))
+                .filter((el) => isVisible(el) && !bad.test(textOf(el)));
+            if (buttons.length > 0) {
+                buttons[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                return true;
+            }
+        }
+        return false;
+    }).catch(() => false);
+
+    if (picked) {
+        console.log('🤖 已自动选择首个可用选项');
+        return true;
+    }
+    return false;
+}
+
 function startPermissionWatcher(page) {
     let running = true;
     const loop = async () => {
         while (running) {
             await autoAllowPermissions(page).catch(() => undefined);
+            await autoAnswerModelQuestion(page).catch(() => undefined);
             await page.waitForTimeout(800).catch(() => undefined);
         }
     };
@@ -354,13 +577,104 @@ async function grabSessionId(page, electronApp) {
     return text;
 }
 
-async function setupTraeContext(page, options) {
-    const soloOk = await clickFirstVisible(page, SELECTORS.soloCoder, 5000) || await clickByText(page, ['SOLO Coder', 'Solo Coder'], 5000);
-    if (!soloOk) {
-        console.warn('⚠️ 未确认切换 SOLO Coder，继续执行。');
+async function isSoloCoderActive(page) {
+    const indicatorSelectors = [
+        '[data-testid="ai-mode-solo-coder"][aria-selected="true"]',
+        '[data-testid="solo-coder"][aria-selected="true"]',
+        '[data-testid*="solo"][aria-selected="true"]',
+        '[data-testid*="solo"][aria-pressed="true"]',
+        '[data-testid*="solo"].active',
+        '[data-testid*="solo"].selected'
+    ];
+    for (const selector of indicatorSelectors) {
+        const loc = page.locator(selector).first();
+        if (await loc.count() > 0 && await loc.isVisible().catch(() => false)) {
+            return true;
+        }
     }
 
-    await selectFixedModel(page, options.modelName);
+    return page.evaluate(() => {
+        const nodes = Array.from(document.querySelectorAll('*'));
+        const soloNodes = nodes.filter((el) => /solo\s*coder/i.test((el.textContent || '').trim()));
+        return soloNodes.some((el) => {
+            const cls = String(el.className || '').toLowerCase();
+            const selected = el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true';
+            return selected || cls.includes('active') || cls.includes('selected');
+        });
+    }).catch(() => false);
+}
+
+async function ensureSoloCoderMode(page) {
+    if (await isSoloCoderActive(page)) return true;
+
+    const textVariants = ['SOLO Coder', 'Solo Coder', 'SOLO', 'Solo'];
+    for (let i = 0; i < 4; i += 1) {
+        const bySelector = await clickFirstVisible(page, SELECTORS.soloCoder, 2500);
+        if (!bySelector) {
+            await clickByText(page, textVariants, 2500);
+        }
+        await page.waitForTimeout(300);
+        if (await isSoloCoderActive(page)) return true;
+    }
+    return false;
+}
+
+async function isAutoModeActive(page) {
+    const selectedAutoSelectors = [
+        '[data-testid="ai-mode-auto"][aria-selected="true"]',
+        '[data-testid*="auto"][aria-selected="true"]',
+        '[data-testid*="auto"][aria-pressed="true"]',
+        '[data-testid*="auto"].active',
+        '[data-testid*="auto"].selected'
+    ];
+    for (const selector of selectedAutoSelectors) {
+        const loc = page.locator(selector).first();
+        if (await loc.count() > 0 && await loc.isVisible().catch(() => false)) {
+            return true;
+        }
+    }
+    return page.evaluate(() => {
+        const nodes = Array.from(document.querySelectorAll('*'));
+        const autoNodes = nodes.filter((el) => /(^|\s)(auto|自动)(\s|$)/i.test((el.textContent || '').trim()));
+        return autoNodes.some((el) => {
+            const cls = String(el.className || '').toLowerCase();
+            const selected = el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true';
+            return selected || cls.includes('active') || cls.includes('selected');
+        });
+    }).catch(() => false);
+}
+
+async function ensureNonAutoMode(page) {
+    if (!(await isAutoModeActive(page))) return true;
+
+    for (let i = 0; i < 3; i += 1) {
+        const manualClicked = await clickFirstVisible(page, SELECTORS.manualMode, 2000) || await clickByText(page, ['Manual', '手动', '非自动'], 2000);
+        if (!manualClicked) {
+            // 某些 UI 里 auto 是 toggle，点击一次可切回非自动
+            await clickFirstVisible(page, SELECTORS.autoMode, 1500).catch(() => undefined);
+        }
+        await page.waitForTimeout(300);
+        if (!(await isAutoModeActive(page))) return true;
+    }
+    return false;
+}
+
+async function setupTraeContext(page, options) {
+    if (options.runMode === 'manual') {
+        const manualOk = await ensureNonAutoMode(page);
+        if (!manualOk) {
+            console.warn('⚠️ 未确认切到非自动模式。请手动切换为 Manual/非自动后重试。');
+        } else {
+            console.log('✅ 已切换到非自动模式');
+        }
+    }
+
+    const soloOk = await ensureSoloCoderMode(page);
+    if (!soloOk) {
+        console.warn('⚠️ 未能切换到 SOLO Coder。请先手动切换后重试。');
+    }
+
+    await selectFixedModel(page, options.modelName, options.strictModelValidation);
     console.log(`✅ 已选择模型: ${options.modelName}`);
 
     const started = await clickFirstVisible(page, SELECTORS.newSession, 3000);
@@ -400,94 +714,124 @@ async function runUiRound(electronApp, page, options) {
 
 async function main() {
     const args = parseArgs(process.argv.slice(2));
-    const prompt = args.prompt || process.env.TRAE_PROMPT;
-    if (!prompt) {
-        throw new Error('缺少 prompt。请传入 --prompt "你的问题"');
+    const prompt = args.prompt || USER_CONFIG.prompt || process.env.TRAE_PROMPT;
+    const promptListPath = args['prompt-list'] || USER_CONFIG.promptListPath;
+    const promptList = promptListPath ? loadPromptList(promptListPath) : [];
+    if (!prompt && promptList.length === 0) {
+        throw new Error('缺少输入。请在 USER_CONFIG.prompt 或 USER_CONFIG.promptListPath 填写问题。');
     }
 
-    const projectPath = expandHome(args.project || process.cwd());
-    const modelName = args.model || process.env.TRAE_MODEL || DEFAULTS.modelName;
-    const newSession = Boolean(args['new-session']);
-    const autoApprove = Boolean(args.yes || args['auto-approve']);
+    const projectPath = expandHome(args.project || USER_CONFIG.projectPath || process.cwd());
+    const modelName = args.model || USER_CONFIG.modelName || process.env.TRAE_MODEL || DEFAULTS.modelName;
+    const strictModelValidation = Boolean(
+        args['strict-model-validation']
+        || USER_CONFIG.strictModelValidation
+        || DEFAULTS.strictModelValidation
+    );
+    const runMode = args.mode || USER_CONFIG.runMode || process.env.TRAE_RUN_MODE || DEFAULTS.runMode;
+    const newSession = Boolean(args['new-session'] || USER_CONFIG.newSession);
+    const autoApprove = Boolean(args.yes || args['auto-approve'] || USER_CONFIG.autoApprove);
+    const debug = Boolean(args.debug || USER_CONFIG.debug);
+    const prompts = prompt ? [prompt] : promptList;
 
     console.log('📂 项目目录:', projectPath);
     console.log('🤖 固定模型:', modelName);
-    console.log('🆕 新会话:', newSession);
+    console.log('🔍 严格模型校验:', strictModelValidation);
+    console.log('⚙️ 运行模式:', runMode);
+    console.log('🆕 首轮新会话:', newSession || Boolean(promptListPath));
     console.log('✅ 自动确认:', autoApprove);
+    console.log('🧪 本次问题数量:', prompts.length);
 
     const repoRoot = ensureGitRepo(projectPath);
     const { remoteName, repoSlug } = getCurrentRepoInfo(repoRoot);
     const mainBranch = detectMainBranch(repoRoot, remoteName);
-    const { statePath, data: state } = loadState(repoRoot, DEFAULTS.stateFileName);
-    const prBaseBranch = (!newSession && state.lastRoundBranch) ? state.lastRoundBranch : mainBranch;
-
+    const { statePath } = loadState(repoRoot, DEFAULTS.stateFileName);
     console.log('🌿 主干分支:', mainBranch);
     console.log('🔗 本仓库(fork):', repoSlug);
-    console.log('🎯 本轮 PR base:', prBaseBranch);
 
-    const branchName = createRoundBranch(repoRoot, newSession);
-    console.log('✅ 已创建分支:', branchName);
+    for (let i = 0; i < prompts.length; i += 1) {
+        const roundPrompt = prompts[i];
+        const roundNewSession = i === 0 ? (newSession || Boolean(promptListPath)) : false;
+        const currentState = loadState(repoRoot, DEFAULTS.stateFileName).data;
+        const prBaseBranch = (!roundNewSession && currentState.lastRoundBranch) ? currentState.lastRoundBranch : mainBranch;
+        const branchName = createRoundBranch(repoRoot, roundNewSession);
 
-    const electronApp = await electron.launch({
-        executablePath: DEFAULTS.executablePath,
-        args: [projectPath]
-    });
+        console.log(`\n🚀 开始第 ${i + 1}/${prompts.length} 轮`);
+        console.log('🎯 本轮 PR base:', prBaseBranch);
+        console.log('✅ 已创建分支:', branchName);
 
-    const window = await electronApp.firstWindow();
-
-    try {
-        const result = await runUiRound(electronApp, window, { prompt, modelName, newSession });
-        const sessionId = result.sessionId;
-        console.log('🆔 sessionId:', sessionId);
-
-        if (!hasGitChanges(repoRoot)) {
-            console.log('ℹ️ 没有检测到代码改动，跳过 commit/push/PR。');
-            return;
-        }
-
-        const commitMessage = `auto(turn): ${sessionId} | model=${modelName}`;
-        const changeSummary = getGitStatusSummary(repoRoot);
-        printSubmissionPlan({
-            repoSlug,
-            mainBranch,
-            headBranch: branchName,
-            baseBranch: prBaseBranch,
-            sessionId,
-            commitMessage,
-            changeSummary
-        });
-
-        if (!autoApprove) {
-            const confirmed = await askForConfirmation('是否继续执行 commit/push/create-pr？输入 y 确认: ');
-            if (!confirmed) {
-                console.log('⏸️ 已取消提交流程，保留当前分支与工作区改动。');
-                return;
+        const runtimeHome = DEFAULTS.useSandboxHome ? ensureElectronWritableHome(repoRoot) : process.env.HOME;
+        const electronApp = await electron.launch({
+            executablePath: DEFAULTS.executablePath,
+            args: [projectPath],
+            env: {
+                ...process.env,
+                HOME: runtimeHome
             }
-        }
-
-        commitAndPush(repoRoot, remoteName, branchName, commitMessage);
-        console.log('✅ 已提交并推送');
-
-        const prUrl = createPr(repoRoot, repoSlug, prBaseBranch, branchName, sessionId);
-        console.log('✅ 已创建 PR:', prUrl);
-
-        saveState(statePath, {
-            lastSessionId: sessionId,
-            lastRoundBranch: branchName,
-            updatedAt: new Date().toISOString()
         });
-        console.log('💾 已更新状态文件:', statePath);
-    } catch (error) {
-        const screenshotPath = path.join(repoRoot, `trae-automation-error-${Date.now()}.png`);
-        await window.screenshot({ path: screenshotPath, fullPage: true }).catch(() => undefined);
-        console.error('❌ 执行失败:', error.message);
-        console.error('📸 错误截图:', screenshotPath);
-        throw error;
-    } finally {
-        if (!args.debug) {
-            await electronApp.close().catch(() => undefined);
-        } else {
-            console.log('🐞 debug 模式保留 Trae 窗口。');
+
+        const window = await electronApp.firstWindow();
+
+        try {
+            const result = await runUiRound(electronApp, window, {
+                prompt: roundPrompt,
+                modelName,
+                newSession: roundNewSession,
+                runMode,
+                strictModelValidation
+            });
+            const sessionId = result.sessionId;
+            console.log('🆔 sessionId:', sessionId);
+
+            if (!hasGitChanges(repoRoot)) {
+                console.log('ℹ️ 没有检测到代码改动，跳过 commit/push/PR。');
+                continue;
+            }
+
+            const commitMessage = `auto(turn): ${sessionId} | model=${modelName}`;
+            const changeSummary = getGitStatusSummary(repoRoot);
+            printSubmissionPlan({
+                repoSlug,
+                mainBranch,
+                headBranch: branchName,
+                baseBranch: prBaseBranch,
+                sessionId,
+                commitMessage,
+                changeSummary
+            });
+
+            if (!autoApprove) {
+                const confirmed = await askForConfirmation('是否继续执行 commit/push/create-pr？输入 y 确认: ');
+                if (!confirmed) {
+                    console.log('⏸️ 已取消提交流程，保留当前分支与工作区改动。');
+                    return;
+                }
+            }
+
+            commitAndPush(repoRoot, remoteName, branchName, commitMessage);
+            console.log('✅ 已提交并推送');
+
+            const prUrl = createPr(repoRoot, repoSlug, prBaseBranch, branchName, sessionId);
+            console.log('✅ 已创建 PR:', prUrl);
+
+            saveState(statePath, {
+                lastSessionId: sessionId,
+                lastRoundBranch: branchName,
+                updatedAt: new Date().toISOString()
+            });
+            console.log('💾 已更新状态文件:', statePath);
+        } catch (error) {
+            const screenshotPath = path.join(repoRoot, `trae-automation-error-${Date.now()}.png`);
+            await window.screenshot({ path: screenshotPath, fullPage: true }).catch(() => undefined);
+            console.error('❌ 执行失败:', error.message);
+            console.error('📸 错误截图:', screenshotPath);
+            throw error;
+        } finally {
+            if (!debug) {
+                await electronApp.close().catch(() => undefined);
+            } else {
+                console.log('🐞 debug 模式保留 Trae 窗口。');
+            }
         }
     }
 }
