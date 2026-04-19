@@ -325,6 +325,18 @@ function buildPrCreateCommand(repoSlug, baseBranch, headBranch, title) {
     ].join(' ');
 }
 
+function buildCompareUrl(repoSlug, baseBranch, headBranch, title) {
+    const base = encodeURIComponent(baseBranch);
+    const head = encodeURIComponent(headBranch);
+    const titleQuery = encodeURIComponent(title);
+    return `https://github.com/${repoSlug}/compare/${base}...${head}?expand=1&title=${titleQuery}`;
+}
+
+function openUrl(url) {
+    const res = spawnSync('open', [url], { encoding: 'utf8' });
+    return res.status === 0;
+}
+
 async function clickFirstVisible(page, selectors, timeoutMs = 5000, force = true) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -489,45 +501,68 @@ async function autoAllowPermissions(page) {
     return false;
 }
 
-async function autoAnswerModelQuestion(page) {
-    // 1) 优先点击明确标注“推荐”的选项
-    const recommendedOption = page.getByRole('button', { name: /(推荐|recommended)/i }).first();
-    if (await recommendedOption.count() > 0 && await recommendedOption.isVisible().catch(() => false)) {
-        await recommendedOption.click({ force: true }).catch(() => undefined);
-        console.log('🤖 已自动选择推荐选项');
-        return true;
-    }
-
-    // 2) 若无推荐标记，尝试在“提问/选择”区域点第一个可选按钮
-    const picked = await page.evaluate(() => {
+async function autoAnswerModelQuestion(page, state) {
+    // 仅处理“等待操作 + 下一个”类型的问题卡，避免误点其他按钮（如打开官网）
+    const result = await page.evaluate((handledKeys, minIntervalMs, lastActionAt) => {
         const isVisible = (el) => {
             const rect = el.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0) return false;
             const style = window.getComputedStyle(el);
             return style.visibility !== 'hidden' && style.display !== 'none' && style.pointerEvents !== 'none';
         };
-
         const textOf = (el) => (el.textContent || '').trim();
-        const hasQuestionHint = (el) => /请选择|你希望|选择一个|select|choose/i.test(textOf(el));
 
-        const all = Array.from(document.querySelectorAll('*'));
-        const containers = all.filter((el) => hasQuestionHint(el) && isVisible(el));
-        if (containers.length === 0) return false;
+        const nextButtons = Array.from(document.querySelectorAll('button,[role="button"]'))
+            .filter((el) => isVisible(el) && /^下一个$|^Next$/i.test(textOf(el)));
+        if (nextButtons.length === 0) return { acted: false, key: '', reason: 'no-next' };
 
-        const bad = /取消|关闭|cancel|close|稍后|later/i;
-        for (const container of containers) {
-            const buttons = Array.from(container.querySelectorAll('button,[role="button"]'))
-                .filter((el) => isVisible(el) && !bad.test(textOf(el)));
-            if (buttons.length > 0) {
-                buttons[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                return true;
+        for (const nextBtn of nextButtons) {
+            let container = nextBtn;
+            for (let i = 0; i < 10 && container; i += 1) {
+                const txt = textOf(container);
+                if (/正在等待你的操作|请选择|你希望|选择一个|\/\d+/.test(txt)) break;
+                container = container.parentElement;
             }
-        }
-        return false;
-    }).catch(() => false);
+            if (!container || !isVisible(container)) continue;
 
-    if (picked) {
-        console.log('🤖 已自动选择首个可用选项');
+            const containerText = textOf(container);
+            const stepMatch = containerText.match(/(\d+\s*\/\s*\d+)/);
+            const key = stepMatch ? stepMatch[1].replace(/\s+/g, '') : containerText.slice(0, 40);
+            if (!key) continue;
+            if (handledKeys.includes(key)) continue;
+            if (Date.now() - lastActionAt < minIntervalMs) continue;
+
+            // 先选第一项：优先点 radio；否则点第一条候选行
+            const radios = Array.from(container.querySelectorAll('[role="radio"], input[type="radio"], .semi-radio, .radio'))
+                .filter((el) => isVisible(el));
+            if (radios.length > 0) {
+                radios[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            } else {
+                const optionRows = Array.from(container.querySelectorAll('label,li,div'))
+                    .filter((el) => {
+                        if (!isVisible(el)) return false;
+                        const t = textOf(el);
+                        if (!t) return false;
+                        if (/取消|下一个|Next|其他|关闭|返回|稍后/i.test(t)) return false;
+                        return t.length >= 2;
+                    });
+                if (optionRows.length > 0) {
+                    optionRows[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                }
+            }
+
+            nextBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            return { acted: true, key, reason: 'picked-first-then-next' };
+        }
+        return { acted: false, key: '', reason: 'no-target-container' };
+    }, Array.from(state.handledQuestionKeys), state.minIntervalMs, state.lastActionAt).catch(() => ({ acted: false, key: '', reason: 'eval-error' }));
+
+    if (result.acted) {
+        state.lastActionAt = Date.now();
+        if (result.key) {
+            state.handledQuestionKeys.add(result.key);
+        }
+        console.log(`🤖 已自动应答提问: ${result.key || 'unknown-step'}`);
         return true;
     }
     return false;
@@ -535,10 +570,15 @@ async function autoAnswerModelQuestion(page) {
 
 function startPermissionWatcher(page) {
     let running = true;
+    const autoAnswerState = {
+        handledQuestionKeys: new Set(),
+        lastActionAt: 0,
+        minIntervalMs: 1200
+    };
     const loop = async () => {
         while (running) {
             await autoAllowPermissions(page).catch(() => undefined);
-            await autoAnswerModelQuestion(page).catch(() => undefined);
+            await autoAnswerModelQuestion(page, autoAnswerState).catch(() => undefined);
             await page.waitForTimeout(800).catch(() => undefined);
         }
     };
@@ -841,8 +881,16 @@ async function main() {
                 console.log('✅ 已创建 PR:', prUrl);
             } catch (prError) {
                 const fallbackCmd = buildPrCreateCommand(repoSlug, prBaseBranch, branchName, sessionId);
+                const compareUrl = buildCompareUrl(repoSlug, prBaseBranch, branchName, sessionId);
                 console.warn('⚠️ 创建 PR 失败，但本轮代码已提交并推送。');
                 console.warn(`⚠️ 原因: ${prError.message}`);
+                const opened = openUrl(compareUrl);
+                if (opened) {
+                    console.warn('👉 已自动打开 PR 创建页面，请在浏览器点 Create pull request。');
+                } else {
+                    console.warn('👉 未能自动打开浏览器，请手动打开以下链接创建 PR:');
+                }
+                console.warn(`👉 PR 创建链接: ${compareUrl}`);
                 console.warn('👉 请先执行: gh auth login');
                 console.warn(`👉 然后手动执行: ${fallbackCmd}`);
                 if (strictPrCreation) {
